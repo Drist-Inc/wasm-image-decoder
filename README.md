@@ -12,7 +12,7 @@ Standalone `wasm32-none` + `wasm2c` sandboxed image decoder (PNG, JPEG + EXIF or
 ## Validation Suite
 
 1. `check_zero_imports`: verifies zero host imports in `generated/driscord_img_decoder.h` and required `WASM_RT_*` hardening compile definitions.
-2. `test_decoder_formats`: validates 13 real PNG (RGB/RGBA/grayscale/indexed/Adam7 interlaced), JPEG (baseline/progressive + all 8 EXIF orientations), GIF (static/animated first frame), and BMP (24/32-bit, top-down/bottom-up) fixtures in both `RGBA` and `BGRA` pixel orders.
+2. `test_decoder_formats`: validates 14 real PNG (RGB/RGBA/grayscale/indexed/Adam7 interlaced, including a 512x512 output comparison for both APIs), JPEG (baseline/progressive + all 8 EXIF orientations), GIF (static/animated first frame), and BMP (24/32-bit, top-down/bottom-up) fixtures in both `RGBA` and `BGRA` pixel orders.
 3. `test_guard_pages`: `mmap` + `mprotect(PROT_NONE)` guard-page harness around input and output buffers (6,240 alignment/truncation/read-only cases).
 4. `test_fuzz_bombs`: decompression bombs (65535x65535 PNG/JPEG/GIF/BMP), memory cap enforcement, all prefix truncations (1,837 prefixes), 2,600 deterministic bit-flip mutations, and 200 repeated trap recoveries (verified under ASan+UBSan+LSan).
 5. `test_threads` + `bench_decoder`: 4-thread concurrent cold-start/trap/decode isolation (verified under TSan) and 3-round median `CLOCK_PROCESS_CPUTIME_ID` micro-benchmark.

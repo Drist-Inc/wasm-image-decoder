@@ -75,9 +75,13 @@ std::expected<ImageInfo, DecodeError> decode_impl(std::span<const uint8_t> input
         return std::unexpected(InvalidOrUnsupportedImage);
 
     const auto size = static_cast<size_t>(pixels * 4);
+    const auto* source = memory.data + start;
     if (owned) {
         try {
-            owned->resize(size);
+            if (top_down)
+                owned->resize(size);
+            else
+                owned->assign(source, source + size);
         } catch (const std::bad_alloc&) {
             return std::unexpected(MemoryLimitExceeded);
         }
@@ -88,9 +92,9 @@ std::expected<ImageInfo, DecodeError> decode_impl(std::span<const uint8_t> input
     if (top_down) {
         const size_t stride = size / height;
         for (size_t y = 0; y < height; ++y)
-            std::memcpy(output.data() + y * stride, memory.data + start + (height - 1 - y) * stride, stride);
-    } else {
-        std::memcpy(output.data(), memory.data + start, size);
+            std::memcpy(output.data() + y * stride, source + (height - 1 - y) * stride, stride);
+    } else if (!owned) {
+        std::memcpy(output.data(), source, size);
     }
     if (limits.order == PixelOrder::BGRA)
         for (size_t i = 0; i < size; i += 4)

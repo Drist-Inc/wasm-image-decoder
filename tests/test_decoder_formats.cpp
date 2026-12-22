@@ -13,15 +13,18 @@ void verify(const Image& image, const Sample& sample, PixelOrder order, std::str
     CHECK(image.pixels.size() == image.width * image.height * 4);
     const std::string_view name = sample.name;
     const bool jpeg = sample.format == ImageFormat::Jpeg;
+    const bool large = name == "large.png";
     for (unsigned y = 0; y < image.height; ++y) {
         for (unsigned x = 0; x < image.width; ++x) {
-            const unsigned i = (x + 3 * y) % 6;
+            // large.png is a nearest-neighbor enlargement of the 3x2 RGBA swatch.
+            const unsigned i =
+                large ? (2 * x + 1) * 3 / (2 * image.width) + 3 * (2 * y / image.height) : (x + 3 * y) % 6;
             Pixel pixel = colors[i];
             if (jpeg)
                 pixel = colors[tiles[(y/8) * (image.width/8) + x/8] - '0'];
             if (name == "gray.png")
                 pixel = {alpha[i],alpha[i],alpha[i],255};
-            if (name == "rgba.png" || name.ends_with("32.bmp"))
+            if (large || name == "rgba.png" || name.ends_with("32.bmp"))
                 pixel[3] = alpha[i];
             if (name == "animated.gif" && i == 0)
                 pixel = {0,0,0,0};
@@ -35,7 +38,31 @@ void verify(const Image& image, const Sample& sample, PixelOrder order, std::str
     }
 }
 
+void verify_large_png() {
+    constexpr Sample sample{"large.png", ImageFormat::Png, 512, 512};
+    constexpr size_t bytes = sample.width * sample.height * 4;
+    constexpr Pixel tail{1, 2, 3, 4};
+    const auto data = load(sample.name);
+    Bytes output(bytes + tail.size());
+    std::ranges::copy(tail, output.begin() + bytes);
+    for (auto order : {PixelOrder::RGBA, PixelOrder::BGRA}) {
+        const DecodeLimits limits{.order = order};
+        const auto image = decode(data, limits);
+        CHECK(image);
+        verify(*image, sample, order);
+        for (size_t capacity : {bytes, output.size()}) {
+            std::fill_n(output.begin(), bytes, 0xa5);
+            const auto info = decode_into(data, std::span(output).first(capacity), limits);
+            CHECK(info && info->width == sample.width && info->height == sample.height);
+            CHECK(info->format == sample.format);
+            CHECK(std::ranges::equal(std::span(output).first(bytes), image->pixels));
+            CHECK(std::ranges::equal(std::span(output).subspan(bytes), tail));
+        }
+    }
+}
+
 int main() {
+    verify_large_png();
     for (const auto& sample : samples) {
         const auto data = load(sample.name);
         std::fprintf(stderr,"%s\n",sample.name);
@@ -66,5 +93,5 @@ int main() {
             verify(*rotated,sample,PixelOrder::RGBA,tiles[orientation-1]);
         }
     }
-    std::puts("Verified all pixels in 13 fixtures, both channel orders and 8 JPEG orientations");
+    std::puts("Verified all pixels in 14 fixtures, both channel orders and 8 JPEG orientations");
 }
