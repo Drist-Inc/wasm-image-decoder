@@ -30,6 +30,7 @@ clang \
     -O3 \
     -fno-exceptions \
     -mcpu=mvp \
+    -msimd128 \
     -mbulk-memory \
     -msign-ext \
     -mnontrapping-fptoint \

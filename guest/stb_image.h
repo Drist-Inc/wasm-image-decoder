@@ -788,6 +788,13 @@ static int stbi__sse2_available(void)
 #endif
 #endif
 
+// WebAssembly SIMD128
+#if defined(__wasm_simd128__) && !defined(STBI_NO_SIMD)
+#define STBI_WASM_SIMD128
+#include <wasm_simd128.h>
+#define STBI_SIMD_ALIGN(type, name) type name __attribute__((aligned(16)))
+#endif
+
 #ifndef STBI_SIMD_ALIGN
 #define STBI_SIMD_ALIGN(type, name) type name
 #endif
@@ -2912,6 +2919,159 @@ static void stbi__idct_simd(stbi_uc *out, int out_stride, short data[64])
 
 #endif // STBI_NEON
 
+#ifdef STBI_WASM_SIMD128
+static void stbi__idct_simd(stbi_uc *out, int out_stride, short data[64])
+{
+   v128_t row0, row1, row2, row3, row4, row5, row6, row7;
+   v128_t tmp;
+
+   #define dct_const(x,y)  wasm_i16x8_make((x),(y),(x),(y),(x),(y),(x),(y))
+
+   #define dct_rot(out0,out1, x,y,c0,c1) \
+      v128_t c0##lo = wasm_i16x8_shuffle((x),(y), 0,8, 1,9, 2,10, 3,11); \
+      v128_t c0##hi = wasm_i16x8_shuffle((x),(y), 4,12, 5,13, 6,14, 7,15); \
+      v128_t out0##_l = wasm_i32x4_dot_i16x8(c0##lo, c0); \
+      v128_t out0##_h = wasm_i32x4_dot_i16x8(c0##hi, c0); \
+      v128_t out1##_l = wasm_i32x4_dot_i16x8(c0##lo, c1); \
+      v128_t out1##_h = wasm_i32x4_dot_i16x8(c0##hi, c1)
+
+   #define dct_widen(out, in) \
+      v128_t out##_l = wasm_i32x4_shl(wasm_i32x4_extend_low_i16x8((in)), 12); \
+      v128_t out##_h = wasm_i32x4_shl(wasm_i32x4_extend_high_i16x8((in)), 12)
+
+   #define dct_wadd(out, a, b) \
+      v128_t out##_l = wasm_i32x4_add(a##_l, b##_l); \
+      v128_t out##_h = wasm_i32x4_add(a##_h, b##_h)
+
+   #define dct_wsub(out, a, b) \
+      v128_t out##_l = wasm_i32x4_sub(a##_l, b##_l); \
+      v128_t out##_h = wasm_i32x4_sub(a##_h, b##_h)
+
+   #define dct_bfly32o(out0, out1, a,b,bias,s) \
+      { \
+         v128_t abiased_l = wasm_i32x4_add(a##_l, bias); \
+         v128_t abiased_h = wasm_i32x4_add(a##_h, bias); \
+         dct_wadd(sum, abiased, b); \
+         dct_wsub(dif, abiased, b); \
+         out0 = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(sum_l, s), wasm_i32x4_shr(sum_h, s)); \
+         out1 = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(dif_l, s), wasm_i32x4_shr(dif_h, s)); \
+      }
+
+   #define dct_interleave8(a, b) \
+      tmp = a; \
+      a = wasm_i8x16_shuffle(a, b, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23); \
+      b = wasm_i8x16_shuffle(tmp, b, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31)
+
+   #define dct_interleave16(a, b) \
+      tmp = a; \
+      a = wasm_i16x8_shuffle(a, b, 0,8, 1,9, 2,10, 3,11); \
+      b = wasm_i16x8_shuffle(tmp, b, 4,12, 5,13, 6,14, 7,15)
+
+   #define dct_pass(bias,shift) \
+      { \
+         dct_rot(t2e,t3e, row2,row6, rot0_0,rot0_1); \
+         v128_t sum04 = wasm_i16x8_add(row0, row4); \
+         v128_t dif04 = wasm_i16x8_sub(row0, row4); \
+         dct_widen(t0e, sum04); \
+         dct_widen(t1e, dif04); \
+         dct_wadd(x0, t0e, t3e); \
+         dct_wsub(x3, t0e, t3e); \
+         dct_wadd(x1, t1e, t2e); \
+         dct_wsub(x2, t1e, t2e); \
+         dct_rot(y0o,y2o, row7,row3, rot2_0,rot2_1); \
+         dct_rot(y1o,y3o, row5,row1, rot3_0,rot3_1); \
+         v128_t sum17 = wasm_i16x8_add(row1, row7); \
+         v128_t sum35 = wasm_i16x8_add(row3, row5); \
+         dct_rot(y4o,y5o, sum17,sum35, rot1_0,rot1_1); \
+         dct_wadd(x4, y0o, y4o); \
+         dct_wadd(x5, y1o, y5o); \
+         dct_wadd(x6, y2o, y5o); \
+         dct_wadd(x7, y3o, y4o); \
+         dct_bfly32o(row0,row7, x0,x7,bias,shift); \
+         dct_bfly32o(row1,row6, x1,x6,bias,shift); \
+         dct_bfly32o(row2,row5, x2,x5,bias,shift); \
+         dct_bfly32o(row3,row4, x3,x4,bias,shift); \
+      }
+
+   v128_t rot0_0 = dct_const(stbi__f2f(0.5411961f), stbi__f2f(0.5411961f) + stbi__f2f(-1.847759065f));
+   v128_t rot0_1 = dct_const(stbi__f2f(0.5411961f) + stbi__f2f( 0.765366865f), stbi__f2f(0.5411961f));
+   v128_t rot1_0 = dct_const(stbi__f2f(1.175875602f) + stbi__f2f(-0.899976223f), stbi__f2f(1.175875602f));
+   v128_t rot1_1 = dct_const(stbi__f2f(1.175875602f), stbi__f2f(1.175875602f) + stbi__f2f(-2.562915447f));
+   v128_t rot2_0 = dct_const(stbi__f2f(-1.961570560f) + stbi__f2f( 0.298631336f), stbi__f2f(-1.961570560f));
+   v128_t rot2_1 = dct_const(stbi__f2f(-1.961570560f), stbi__f2f(-1.961570560f) + stbi__f2f( 3.072711026f));
+   v128_t rot3_0 = dct_const(stbi__f2f(-0.390180644f) + stbi__f2f( 2.053119869f), stbi__f2f(-0.390180644f));
+   v128_t rot3_1 = dct_const(stbi__f2f(-0.390180644f), stbi__f2f(-0.390180644f) + stbi__f2f( 1.501321110f));
+
+   v128_t bias_0 = wasm_i32x4_splat(512);
+   v128_t bias_1 = wasm_i32x4_splat(65536 + (128<<17));
+
+   row0 = wasm_v128_load(data + 0*8);
+   row1 = wasm_v128_load(data + 1*8);
+   row2 = wasm_v128_load(data + 2*8);
+   row3 = wasm_v128_load(data + 3*8);
+   row4 = wasm_v128_load(data + 4*8);
+   row5 = wasm_v128_load(data + 5*8);
+   row6 = wasm_v128_load(data + 6*8);
+   row7 = wasm_v128_load(data + 7*8);
+
+   dct_pass(bias_0, 10);
+
+   {
+      dct_interleave16(row0, row4);
+      dct_interleave16(row1, row5);
+      dct_interleave16(row2, row6);
+      dct_interleave16(row3, row7);
+
+      dct_interleave16(row0, row2);
+      dct_interleave16(row1, row3);
+      dct_interleave16(row4, row6);
+      dct_interleave16(row5, row7);
+
+      dct_interleave16(row0, row1);
+      dct_interleave16(row2, row3);
+      dct_interleave16(row4, row5);
+      dct_interleave16(row6, row7);
+   }
+
+   dct_pass(bias_1, 17);
+
+   {
+      v128_t p0 = wasm_u8x16_narrow_i16x8(row0, row1);
+      v128_t p1 = wasm_u8x16_narrow_i16x8(row2, row3);
+      v128_t p2 = wasm_u8x16_narrow_i16x8(row4, row5);
+      v128_t p3 = wasm_u8x16_narrow_i16x8(row6, row7);
+
+      dct_interleave8(p0, p2);
+      dct_interleave8(p1, p3);
+
+      dct_interleave8(p0, p1);
+      dct_interleave8(p2, p3);
+
+      dct_interleave8(p0, p2);
+      dct_interleave8(p1, p3);
+
+      wasm_v128_store64_lane(out, p0, 0); out += out_stride;
+      wasm_v128_store64_lane(out, p0, 1); out += out_stride;
+      wasm_v128_store64_lane(out, p2, 0); out += out_stride;
+      wasm_v128_store64_lane(out, p2, 1); out += out_stride;
+      wasm_v128_store64_lane(out, p1, 0); out += out_stride;
+      wasm_v128_store64_lane(out, p1, 1); out += out_stride;
+      wasm_v128_store64_lane(out, p3, 0); out += out_stride;
+      wasm_v128_store64_lane(out, p3, 1);
+   }
+
+#undef dct_const
+#undef dct_rot
+#undef dct_widen
+#undef dct_wadd
+#undef dct_wsub
+#undef dct_bfly32o
+#undef dct_interleave8
+#undef dct_interleave16
+#undef dct_pass
+}
+#endif // STBI_WASM_SIMD128
+
 #define STBI__MARKER_none  0xff
 // if there's a pending marker from the entropy stream, return that
 // otherwise, fetch from the stream and get a marker. if there's no
@@ -3526,7 +3686,7 @@ static stbi_uc *stbi__resample_row_hv_2(stbi_uc *out, stbi_uc *in_near, stbi_uc 
    return out;
 }
 
-#if defined(STBI_SSE2) || defined(STBI_NEON)
+#if defined(STBI_SSE2) || defined(STBI_NEON) || defined(STBI_WASM_SIMD128)
 static stbi_uc *stbi__resample_row_hv_2_simd(stbi_uc *out, stbi_uc *in_near, stbi_uc *in_far, int w, int hs)
 {
    // need to generate 2x2 samples for every one in input
@@ -3619,6 +3779,32 @@ static stbi_uc *stbi__resample_row_hv_2_simd(stbi_uc *out, stbi_uc *in_near, stb
       o.val[0] = vqrshrun_n_s16(even, 4);
       o.val[1] = vqrshrun_n_s16(odd,  4);
       vst2_u8(out + i*2, o);
+#elif defined(STBI_WASM_SIMD128)
+      v128_t farw  = wasm_u16x8_load8x8(in_far + i);
+      v128_t nearw = wasm_u16x8_load8x8(in_near + i);
+      v128_t diff  = wasm_i16x8_sub(farw, nearw);
+      v128_t nears = wasm_i16x8_shl(nearw, 2);
+      v128_t curr  = wasm_i16x8_add(nears, diff);
+
+      v128_t prv0 = wasm_i16x8_shuffle(curr, curr, 7,0,1,2,3,4,5,6);
+      v128_t nxt0 = wasm_i16x8_shuffle(curr, curr, 1,2,3,4,5,6,7,0);
+      v128_t prev = wasm_i16x8_replace_lane(prv0, 0, (int16_t)t1);
+      v128_t next = wasm_i16x8_replace_lane(nxt0, 7, (int16_t)(3*in_near[i+8] + in_far[i+8]));
+
+      v128_t bias = wasm_i16x8_splat(8);
+      v128_t curs = wasm_i16x8_shl(curr, 2);
+      v128_t prvd = wasm_i16x8_sub(prev, curr);
+      v128_t nxtd = wasm_i16x8_sub(next, curr);
+      v128_t curb = wasm_i16x8_add(curs, bias);
+      v128_t even = wasm_i16x8_add(prvd, curb);
+      v128_t odd  = wasm_i16x8_add(nxtd, curb);
+
+      v128_t int0 = wasm_i16x8_shuffle(even, odd, 0,8, 1,9, 2,10, 3,11);
+      v128_t int1 = wasm_i16x8_shuffle(even, odd, 4,12, 5,13, 6,14, 7,15);
+      v128_t de0  = wasm_u16x8_shr(int0, 4);
+      v128_t de1  = wasm_u16x8_shr(int1, 4);
+
+      wasm_v128_store(out + i*2, wasm_u8x16_narrow_i16x8(de0, de1));
 #endif
 
       // "previous" value for next iter
@@ -3682,7 +3868,7 @@ static void stbi__YCbCr_to_RGB_row(stbi_uc *out, const stbi_uc *y, const stbi_uc
    }
 }
 
-#if defined(STBI_SSE2) || defined(STBI_NEON)
+#if defined(STBI_SSE2) || defined(STBI_NEON) || defined(STBI_WASM_SIMD128)
 static void stbi__YCbCr_to_RGB_simd(stbi_uc *out, stbi_uc const *y, stbi_uc const *pcb, stbi_uc const *pcr, int count, int step)
 {
    int i = 0;
@@ -3794,6 +3980,55 @@ static void stbi__YCbCr_to_RGB_simd(stbi_uc *out, stbi_uc const *y, stbi_uc cons
    }
 #endif
 
+#ifdef STBI_WASM_SIMD128
+   if (step == 4) {
+      v128_t c128   = wasm_i16x8_splat(128);
+      v128_t y_bias = wasm_i32x4_splat(1 << 11);
+      v128_t cr_c0  = wasm_i16x8_splat(   (short) ( 1.40200f*4096.0f+0.5f));
+      v128_t cr_c1  = wasm_i16x8_splat( - (short) ( 0.71414f*4096.0f+0.5f));
+      v128_t cb_c0  = wasm_i16x8_splat( - (short) ( 0.34414f*4096.0f+0.5f));
+      v128_t cb_c1  = wasm_i16x8_splat(   (short) ( 1.77200f*4096.0f+0.5f));
+      v128_t mask_hi = wasm_i32x4_splat(~255);
+      v128_t xw     = wasm_i16x8_splat(255);
+
+      for (; i+7 < count; i += 8) {
+         v128_t y16  = wasm_u16x8_load8x8(y + i);
+         v128_t cr16 = wasm_i16x8_sub(wasm_u16x8_load8x8(pcr + i), c128);
+         v128_t cb16 = wasm_i16x8_sub(wasm_u16x8_load8x8(pcb + i), c128);
+
+         v128_t y_lo = wasm_i32x4_add(wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(y16), 12), y_bias);
+         v128_t y_hi = wasm_i32x4_add(wasm_i32x4_shl(wasm_u32x4_extend_high_u16x8(y16), 12), y_bias);
+
+         v128_t r_lo = wasm_i32x4_shr(wasm_i32x4_add(y_lo, wasm_i32x4_extmul_low_i16x8(cr16, cr_c0)), 12);
+         v128_t r_hi = wasm_i32x4_shr(wasm_i32x4_add(y_hi, wasm_i32x4_extmul_high_i16x8(cr16, cr_c0)), 12);
+         v128_t g_lo = wasm_i32x4_shr(
+            wasm_i32x4_add(wasm_i32x4_add(y_lo, wasm_i32x4_extmul_low_i16x8(cr16, cr_c1)),
+                           wasm_v128_and(wasm_i32x4_extmul_low_i16x8(cb16, cb_c0), mask_hi)), 12);
+         v128_t g_hi = wasm_i32x4_shr(
+            wasm_i32x4_add(wasm_i32x4_add(y_hi, wasm_i32x4_extmul_high_i16x8(cr16, cr_c1)),
+                           wasm_v128_and(wasm_i32x4_extmul_high_i16x8(cb16, cb_c0), mask_hi)), 12);
+         v128_t b_lo = wasm_i32x4_shr(wasm_i32x4_add(y_lo, wasm_i32x4_extmul_low_i16x8(cb16, cb_c1)), 12);
+         v128_t b_hi = wasm_i32x4_shr(wasm_i32x4_add(y_hi, wasm_i32x4_extmul_high_i16x8(cb16, cb_c1)), 12);
+
+         v128_t rw = wasm_i16x8_narrow_i32x4(r_lo, r_hi);
+         v128_t gw = wasm_i16x8_narrow_i32x4(g_lo, g_hi);
+         v128_t bw = wasm_i16x8_narrow_i32x4(b_lo, b_hi);
+
+         v128_t brb = wasm_u8x16_narrow_i16x8(rw, bw);
+         v128_t gxb = wasm_u8x16_narrow_i16x8(gw, xw);
+
+         v128_t t0 = wasm_i8x16_shuffle(brb, gxb, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23);
+         v128_t t1 = wasm_i8x16_shuffle(brb, gxb, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31);
+         v128_t o0 = wasm_i16x8_shuffle(t0, t1, 0,8, 1,9, 2,10, 3,11);
+         v128_t o1 = wasm_i16x8_shuffle(t0, t1, 4,12, 5,13, 6,14, 7,15);
+
+         wasm_v128_store(out + 0, o0);
+         wasm_v128_store(out + 16, o1);
+         out += 32;
+      }
+   }
+#endif
+
    for (; i < count; ++i) {
       int y_fixed = (y[i] << 20) + (1<<19); // rounding
       int r,g,b;
@@ -3833,6 +4068,12 @@ static void stbi__setup_jpeg(stbi__jpeg *j)
 #endif
 
 #ifdef STBI_NEON
+   j->idct_block_kernel = stbi__idct_simd;
+   j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_simd;
+   j->resample_row_hv_2_kernel = stbi__resample_row_hv_2_simd;
+#endif
+
+#ifdef STBI_WASM_SIMD128
    j->idct_block_kernel = stbi__idct_simd;
    j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_simd;
    j->resample_row_hv_2_kernel = stbi__resample_row_hv_2_simd;
@@ -4667,6 +4908,30 @@ static int stbi__paeth(int a, int b, int c)
    return t1;
 }
 
+#ifdef STBI_WASM_SIMD128
+static __attribute__((noinline)) int stbi__png_paeth_simd(stbi_uc *cur, const stbi_uc *raw, const stbi_uc *prior, int filter_bytes, int nk)
+{
+   int k = filter_bytes;
+   v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(cur));
+   v128_t c = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(prior));
+   v128_t mask_ff = wasm_i16x8_splat(0x00FF);
+   for (; k + 4 <= nk; k += filter_bytes) {
+      v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(prior + k));
+      v128_t r = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(raw + k));
+      v128_t c3 = wasm_i16x8_add(wasm_i16x8_shl(c, 1), c);
+      v128_t thresh = wasm_i16x8_sub(c3, wasm_i16x8_add(a, b));
+      v128_t lo = wasm_i16x8_min(a, b);
+      v128_t hi = wasm_i16x8_max(a, b);
+      v128_t t0 = wasm_v128_bitselect(c, lo, wasm_i16x8_gt(hi, thresh));
+      v128_t pred = wasm_v128_bitselect(t0, hi, wasm_i16x8_gt(thresh, lo));
+      a = wasm_v128_and(wasm_i16x8_add(r, pred), mask_ff);
+      wasm_v128_store32_lane(cur + k, wasm_u8x16_narrow_i16x8(a, a), 0);
+      c = b;
+   }
+   return k;
+}
+#endif
+
 static const stbi_uc stbi__depth_scale_table[9] = { 0, 0xff, 0x55, 0, 0x11, 0,0,0, 0x01 };
 
 // adds an extra all-255 alpha channel
@@ -4683,6 +4948,25 @@ static void stbi__create_png_alpha_expand8(stbi_uc *dest, stbi_uc *src, stbi__ui
       }
    } else {
       STBI_ASSERT(img_n == 3);
+#ifdef STBI_WASM_SIMD128
+      if (dest != src) {
+         v128_t alpha255 = wasm_i8x16_splat((int8_t)-1);
+         int xi = 0;
+         for (; xi + 6 <= (int)x; xi += 4) {
+            v128_t v = wasm_v128_load(src + xi * 3);
+            v128_t o = wasm_i8x16_shuffle(v, alpha255,
+               0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16);
+            wasm_v128_store(dest + xi * 4, o);
+         }
+         for (; xi < (int)x; ++xi) {
+            dest[xi*4+0] = src[xi*3+0];
+            dest[xi*4+1] = src[xi*3+1];
+            dest[xi*4+2] = src[xi*3+2];
+            dest[xi*4+3] = 255;
+         }
+         return;
+      }
+#endif
       for (i=x-1; i >= 0; --i) {
          dest[i*4+3] = 255;
          dest[i*4+2] = src[i*3+2];
@@ -4758,23 +5042,76 @@ static int stbi__create_png_image_raw(stbi__png *a, stbi_uc *raw, stbi__uint32 r
          break;
       case STBI__F_sub:
          memcpy(cur, raw, filter_bytes);
-         for (k = filter_bytes; k < nk; ++k)
+         k = filter_bytes;
+#ifdef STBI_WASM_SIMD128
+         if (filter_bytes == 4 && k + 16 <= nk) {
+            v128_t zero = wasm_i8x16_splat(0);
+            v128_t prev = wasm_v128_load32_zero(cur);
+            for (; k + 16 <= nk; k += 16) {
+               v128_t v = wasm_v128_load(raw + k);
+               v = wasm_i8x16_add(v, prev);
+               v = wasm_i8x16_add(v, wasm_i8x16_shuffle(zero, v, 0,1,2,3, 16,17,18,19, 20,21,22,23, 24,25,26,27));
+               v = wasm_i8x16_add(v, wasm_i8x16_shuffle(zero, v, 0,1,2,3, 4,5,6,7, 16,17,18,19, 20,21,22,23));
+               wasm_v128_store(cur + k, v);
+               prev = wasm_i8x16_shuffle(v, zero, 12,13,14,15, 16,17,18,19, 20,21,22,23, 24,25,26,27);
+            }
+         } else if (filter_bytes == 3 && k + 16 <= nk) {
+            v128_t zero = wasm_i8x16_splat(0);
+            v128_t prev = wasm_v128_load32_zero(cur);
+            prev = wasm_i8x16_shuffle(prev, zero, 0,1,2,16, 16,16,16,16, 16,16,16,16, 16,16,16,16);
+            for (; k + 16 <= nk; k += 12) {
+               v128_t v = wasm_v128_load(raw + k);
+               v = wasm_i8x16_add(v, prev);
+               v = wasm_i8x16_add(v, wasm_i8x16_shuffle(zero, v, 0,1,2, 16,17,18, 19,20,21, 22,23,24, 0,0,0,0));
+               v = wasm_i8x16_add(v, wasm_i8x16_shuffle(zero, v, 0,1,2, 0,1,2, 16,17,18, 19,20,21, 0,0,0,0));
+               wasm_v128_store(cur + k, v);
+               prev = wasm_i8x16_shuffle(v, zero, 9,10,11,16, 16,16,16,16, 16,16,16,16, 16,16,16,16);
+            }
+         }
+#endif
+         for (; k < nk; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + cur[k-filter_bytes]);
          break;
       case STBI__F_up:
-         for (k = 0; k < nk; ++k)
+         k = 0;
+#ifdef STBI_WASM_SIMD128
+         for (; k + 16 <= nk; k += 16) {
+            v128_t r = wasm_v128_load(raw + k);
+            v128_t p = wasm_v128_load(prior + k);
+            wasm_v128_store(cur + k, wasm_i8x16_add(r, p));
+         }
+#endif
+         for (; k < nk; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + prior[k]);
          break;
       case STBI__F_avg:
          for (k = 0; k < filter_bytes; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + (prior[k]>>1));
-         for (k = filter_bytes; k < nk; ++k)
+#ifdef STBI_WASM_SIMD128
+         if ((filter_bytes == 4 || filter_bytes == 3) && k + 4 <= nk) {
+            v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(cur));
+            v128_t mask_ff = wasm_i16x8_splat(0x00FF);
+            for (; k + 4 <= nk; k += filter_bytes) {
+               v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(prior + k));
+               v128_t r = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(raw + k));
+               v128_t avg = wasm_u16x8_shr(wasm_i16x8_add(a, b), 1);
+               a = wasm_v128_and(wasm_i16x8_add(r, avg), mask_ff);
+               wasm_v128_store32_lane(cur + k, wasm_u8x16_narrow_i16x8(a, a), 0);
+            }
+         }
+#endif
+         for (; k < nk; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + ((prior[k] + cur[k-filter_bytes])>>1));
          break;
       case STBI__F_paeth:
          for (k = 0; k < filter_bytes; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + prior[k]); // prior[k] == stbi__paeth(0,prior[k],0)
-         for (k = filter_bytes; k < nk; ++k)
+#ifdef STBI_WASM_SIMD128
+         if ((filter_bytes == 4 || filter_bytes == 3) && k + 4 <= nk) {
+            k = stbi__png_paeth_simd(cur, raw, prior, filter_bytes, nk);
+         }
+#endif
+         for (; k < nk; ++k)
             cur[k] = STBI__BYTECAST(raw[k] + stbi__paeth(cur[k-filter_bytes], prior[k], prior[k-filter_bytes]));
          break;
       case STBI__F_avg_first:
@@ -5677,6 +6014,59 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
       }
       for (j=0; j < (int) s->img_y; ++j) {
          if (easy) {
+#ifdef STBI_WASM_SIMD128
+            size_t row_bytes = (size_t) s->img_x * (easy == 2 ? 4u : 3u);
+            if (target == 4 && s->img_buffer && (size_t)(s->img_buffer_end - s->img_buffer) >= row_bytes) {
+               const stbi_uc *src = s->img_buffer;
+               s->img_buffer += row_bytes;
+               if (easy == 1) {
+                  v128_t alpha255 = wasm_i8x16_splat((int8_t)-1);
+                  i = 0;
+                  for (; i + 6 <= (int) s->img_x; i += 4) {
+                     v128_t v = wasm_v128_load(src + i * 3);
+                     v128_t o = wasm_i8x16_shuffle(v, alpha255,
+                        2, 1, 0, 16, 5, 4, 3, 16, 8, 7, 6, 16, 11, 10, 9, 16);
+                     wasm_v128_store(out + z, o);
+                     z += 16;
+                  }
+                  for (; i < (int) s->img_x; ++i) {
+                     out[z+2] = src[i*3+0];
+                     out[z+1] = src[i*3+1];
+                     out[z+0] = src[i*3+2];
+                     out[z+3] = 255;
+                     z += 4;
+                  }
+                  all_a = 255;
+               } else {
+                  v128_t va = wasm_i8x16_splat(0);
+                  i = 0;
+                  for (; i + 4 <= (int) s->img_x; i += 4) {
+                     v128_t v = wasm_v128_load(src + i * 4);
+                     v128_t o = wasm_i8x16_shuffle(v, v,
+                        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+                     wasm_v128_store(out + z, o);
+                     va = wasm_v128_or(va, o);
+                     z += 16;
+                  }
+                  uint32_t a32 = (uint32_t)wasm_i32x4_extract_lane(va, 0) |
+                                 (uint32_t)wasm_i32x4_extract_lane(va, 1) |
+                                 (uint32_t)wasm_i32x4_extract_lane(va, 2) |
+                                 (uint32_t)wasm_i32x4_extract_lane(va, 3);
+                  all_a |= (a32 >> 24);
+                  for (; i < (int) s->img_x; ++i) {
+                     unsigned char a = src[i*4+3];
+                     out[z+2] = src[i*4+0];
+                     out[z+1] = src[i*4+1];
+                     out[z+0] = src[i*4+2];
+                     out[z+3] = a;
+                     all_a |= a;
+                     z += 4;
+                  }
+               }
+               stbi__skip(s, pad);
+               continue;
+            }
+#endif
             for (i=0; i < (int) s->img_x; ++i) {
                unsigned char a;
                out[z+2] = stbi__get8(s);
@@ -5711,10 +6101,20 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
 
    if (flip_vertically) {
       stbi_uc t;
+      int row_bytes = (int) s->img_x * target;
       for (j=0; j < (int) s->img_y>>1; ++j) {
-         stbi_uc *p1 = out +      j     *s->img_x*target;
-         stbi_uc *p2 = out + (s->img_y-1-j)*s->img_x*target;
-         for (i=0; i < (int) s->img_x*target; ++i) {
+         stbi_uc *p1 = out +      j     *row_bytes;
+         stbi_uc *p2 = out + (s->img_y-1-j)*row_bytes;
+         i = 0;
+#ifdef STBI_WASM_SIMD128
+         for (; i + 16 <= row_bytes; i += 16) {
+            v128_t v1 = wasm_v128_load(p1 + i);
+            v128_t v2 = wasm_v128_load(p2 + i);
+            wasm_v128_store(p1 + i, v2);
+            wasm_v128_store(p2 + i, v1);
+         }
+#endif
+         for (; i < row_bytes; ++i) {
             t = p1[i]; p1[i] = p2[i]; p2[i] = t;
          }
       }

@@ -188,7 +188,9 @@ static void* guest_realloc(void* ptr, size_t new_req) {
 #define STBI_NO_HDR
 #define STBI_NO_FAILURE_STRINGS
 #define STBI_NO_THREAD_LOCALS
+#if !defined(__wasm_simd128__)
 #define STBI_NO_SIMD
+#endif
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_ONLY_GIF
