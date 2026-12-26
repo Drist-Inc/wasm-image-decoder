@@ -46,6 +46,9 @@ u32 w2c_driscord__img__decoder_wasm_alloc(w2c_driscord__img__decoder*, u32);
 /* export: 'wasm_free' */
 void w2c_driscord__img__decoder_wasm_free(w2c_driscord__img__decoder*, u32);
 
+/* export: 'wasm_heap_base' */
+u32 w2c_driscord__img__decoder_wasm_heap_base(w2c_driscord__img__decoder*);
+
 /* export: 'wasm_decode' */
 u32 w2c_driscord__img__decoder_wasm_decode(w2c_driscord__img__decoder*, u32, u32, u32, u32, u32, u32, u32);
 

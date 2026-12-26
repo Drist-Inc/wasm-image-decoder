@@ -18,45 +18,15 @@
 #define WASM_PAGE_SIZE 65536u
 #define WASM_HARD_MAX_BYTES (64u * 1024u * 1024u)
 
-/* --- Freestanding memory helpers (no libc imports) --- */
+/* --- Freestanding memory helpers (no libc imports; lowered to wasm bulk-memory) --- */
 
-__attribute__((no_builtin)) void* memcpy(void* dst, const void* src, size_t n) {
-    unsigned char* d = (unsigned char*) dst;
-    const unsigned char* s = (const unsigned char*) src;
-    for (size_t i = 0; i < n; ++i) {
-        d[i] = s[i];
-    }
-    return dst;
-}
+void* memcpy(void* dst, const void* src, size_t n) { return __builtin_memcpy(dst, src, n); }
 
-__attribute__((no_builtin)) void* memmove(void* dst, const void* src, size_t n) {
-    unsigned char* d = (unsigned char*) dst;
-    const unsigned char* s = (const unsigned char*) src;
-    if (d == s || n == 0) {
-        return dst;
-    }
-    if (d < s) {
-        for (size_t i = 0; i < n; ++i) {
-            d[i] = s[i];
-        }
-    } else {
-        for (size_t i = n; i > 0; --i) {
-            d[i - 1] = s[i - 1];
-        }
-    }
-    return dst;
-}
+void* memmove(void* dst, const void* src, size_t n) { return __builtin_memmove(dst, src, n); }
 
-__attribute__((no_builtin)) void* memset(void* dst, int c, size_t n) {
-    unsigned char* d = (unsigned char*) dst;
-    unsigned char v = (unsigned char) c;
-    for (size_t i = 0; i < n; ++i) {
-        d[i] = v;
-    }
-    return dst;
-}
+void* memset(void* dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
 
-__attribute__((no_builtin)) int memcmp(const void* a, const void* b, size_t n) {
+int memcmp(const void* a, const void* b, size_t n) {
     const unsigned char* pa = (const unsigned char*) a;
     const unsigned char* pb = (const unsigned char*) b;
     for (size_t i = 0; i < n; ++i) {
@@ -82,7 +52,7 @@ typedef struct BlockHeader {
 
 _Static_assert(sizeof(BlockHeader) == 16, "BlockHeader must be 16 bytes");
 
-static BlockHeader* g_heap_head = NULL;
+static BlockHeader* g_free_head = NULL;
 static uint32_t g_heap_cursor = 0;
 static uint32_t g_soft_memory_limit = WASM_HARD_MAX_BYTES;
 
@@ -136,9 +106,10 @@ static void* guest_malloc(size_t req) {
 
     heap_init_if_needed();
 
-    /* First-fit search in free list */
-    for (BlockHeader* b = g_heap_head; b != NULL; b = b->next) {
-        if (b->is_free && b->size >= size) {
+    /* First-fit search in free list (contains only freed blocks) */
+    BlockHeader** prev = &g_free_head;
+    for (BlockHeader* b = g_free_head; b != NULL; prev = &b->next, b = b->next) {
+        if (b->size >= size) {
             /* Split if remainder is large enough for a header + 16 bytes */
             if (b->size >= size + (uint32_t) sizeof(BlockHeader) + 16u) {
                 BlockHeader* split = (BlockHeader*) ((unsigned char*) (b + 1) + size);
@@ -147,9 +118,12 @@ static void* guest_malloc(size_t req) {
                 split->next = b->next;
                 split->_pad = 0;
                 b->size = size;
-                b->next = split;
+                *prev = split;
+            } else {
+                *prev = b->next;
             }
             b->is_free = 0;
+            b->next = NULL;
             return (void*) (b + 1);
         }
     }
@@ -168,9 +142,8 @@ static void* guest_malloc(size_t req) {
     g_heap_cursor = next_cursor;
     b->size = size;
     b->is_free = 0;
-    b->next = g_heap_head;
+    b->next = NULL;
     b->_pad = 0;
-    g_heap_head = b;
     return (void*) (b + 1);
 }
 
@@ -179,7 +152,12 @@ static void guest_free(void* ptr) {
         return;
     }
     BlockHeader* b = ((BlockHeader*) ptr) - 1;
+    if (b->is_free) {
+        return;
+    }
     b->is_free = 1;
+    b->next = g_free_head;
+    g_free_head = b;
 }
 
 static void* guest_realloc(void* ptr, size_t new_req) {
@@ -360,49 +338,93 @@ static uint8_t* apply_orientation_rgba(const uint8_t* src,
     if (!dst) {
         return NULL;
     }
-    for (uint32_t y = 0; y < h; ++y) {
-        for (uint32_t x = 0; x < w; ++x) {
-            uint32_t dx = x;
-            uint32_t dy = y;
-            switch (orientation) {
-                case 2:
-                    dx = w - 1u - x;
-                    dy = y;
-                    break;
-                case 3:
-                    dx = w - 1u - x;
-                    dy = h - 1u - y;
-                    break;
-                case 4:
-                    dx = x;
-                    dy = h - 1u - y;
-                    break;
-                case 5:
-                    dx = y;
-                    dy = x;
-                    break;
-                case 6:
-                    dx = h - 1u - y;
-                    dy = x;
-                    break;
-                case 7:
-                    dx = h - 1u - y;
-                    dy = w - 1u - x;
-                    break;
-                case 8:
-                    dx = y;
-                    dy = w - 1u - x;
-                    break;
-                default:
-                    break;
+    const uint32_t* s = (const uint32_t*) (const void*) src;
+    uint32_t* d = (uint32_t*) (void*) dst;
+    const uint32_t tile = 32u;
+
+    switch (orientation) {
+        case 2:
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint32_t* sr = s + (size_t) y * w;
+                uint32_t* dr = d + (size_t) y * w;
+                for (uint32_t x = 0; x < w; ++x) {
+                    dr[w - 1u - x] = sr[x];
+                }
             }
-            const uint8_t* sp = src + ((size_t) y * w + x) * 4u;
-            uint8_t* dp = dst + ((size_t) dy * dw + dx) * 4u;
-            dp[0] = sp[0];
-            dp[1] = sp[1];
-            dp[2] = sp[2];
-            dp[3] = sp[3];
+            break;
+        case 3: {
+            size_t n = (size_t) w * (size_t) h;
+            for (size_t i = 0; i < n; ++i) {
+                d[n - 1u - i] = s[i];
+            }
+            break;
         }
+        case 4:
+            for (uint32_t y = 0; y < h; ++y) {
+                memcpy(d + (size_t) (h - 1u - y) * w, s + (size_t) y * w, (size_t) w * 4u);
+            }
+            break;
+        case 5:
+            for (uint32_t ty = 0; ty < h; ty += tile) {
+                uint32_t y_end = (ty + tile < h) ? (ty + tile) : h;
+                for (uint32_t tx = 0; tx < w; tx += tile) {
+                    uint32_t x_end = (tx + tile < w) ? (tx + tile) : w;
+                    for (uint32_t y = ty; y < y_end; ++y) {
+                        const uint32_t* sr = s + (size_t) y * w;
+                        for (uint32_t x = tx; x < x_end; ++x) {
+                            d[(size_t) x * dw + y] = sr[x];
+                        }
+                    }
+                }
+            }
+            break;
+        case 6:
+            for (uint32_t ty = 0; ty < h; ty += tile) {
+                uint32_t y_end = (ty + tile < h) ? (ty + tile) : h;
+                for (uint32_t tx = 0; tx < w; tx += tile) {
+                    uint32_t x_end = (tx + tile < w) ? (tx + tile) : w;
+                    for (uint32_t y = ty; y < y_end; ++y) {
+                        const uint32_t* sr = s + (size_t) y * w;
+                        uint32_t dx = h - 1u - y;
+                        for (uint32_t x = tx; x < x_end; ++x) {
+                            d[(size_t) x * dw + dx] = sr[x];
+                        }
+                    }
+                }
+            }
+            break;
+        case 7:
+            for (uint32_t ty = 0; ty < h; ty += tile) {
+                uint32_t y_end = (ty + tile < h) ? (ty + tile) : h;
+                for (uint32_t tx = 0; tx < w; tx += tile) {
+                    uint32_t x_end = (tx + tile < w) ? (tx + tile) : w;
+                    for (uint32_t y = ty; y < y_end; ++y) {
+                        const uint32_t* sr = s + (size_t) y * w;
+                        uint32_t dx = h - 1u - y;
+                        for (uint32_t x = tx; x < x_end; ++x) {
+                            d[(size_t) (w - 1u - x) * dw + dx] = sr[x];
+                        }
+                    }
+                }
+            }
+            break;
+        case 8:
+            for (uint32_t ty = 0; ty < h; ty += tile) {
+                uint32_t y_end = (ty + tile < h) ? (ty + tile) : h;
+                for (uint32_t tx = 0; tx < w; tx += tile) {
+                    uint32_t x_end = (tx + tile < w) ? (tx + tile) : w;
+                    for (uint32_t y = ty; y < y_end; ++y) {
+                        const uint32_t* sr = s + (size_t) y * w;
+                        for (uint32_t x = tx; x < x_end; ++x) {
+                            d[(size_t) (w - 1u - x) * dw + y] = sr[x];
+                        }
+                    }
+                }
+            }
+            break;
+        default:
+            memcpy(dst, src, (size_t) total_bytes);
+            break;
     }
     *out_w = dw;
     *out_h = dh;
@@ -438,6 +460,9 @@ uint32_t wasm_alloc(uint32_t size) {
 
 WASM_EXPORT("wasm_free")
 void wasm_free(uint32_t ptr) { guest_free((void*) (uintptr_t) ptr); }
+
+WASM_EXPORT("wasm_heap_base")
+uint32_t wasm_heap_base(void) { return align16((uint32_t) (uintptr_t) &__heap_base); }
 
 WASM_EXPORT("wasm_decode")
 uint32_t wasm_decode(uint32_t data_ptr,
@@ -519,22 +544,18 @@ uint32_t wasm_decode(uint32_t data_ptr,
     }
 
     uint64_t out_rgba_bytes = (uint64_t) final_w * (uint64_t) final_h * 4u;
-    if (out_rgba_bytes > UINT32_MAX - sizeof(DecodedHeader)) {
+    if (out_rgba_bytes > UINT32_MAX - sizeof(DecodedHeader) || (uintptr_t) final_pixels < sizeof(DecodedHeader)) {
         guest_free(final_pixels);
         return 0;
     }
 
-    DecodedHeader* out = (DecodedHeader*) guest_malloc(sizeof(DecodedHeader) + (size_t) out_rgba_bytes);
-    if (!out) {
-        guest_free(final_pixels);
-        return 0;
-    }
+    /* Reuse the 16-byte BlockHeader immediately preceding final_pixels as DecodedHeader (zero-copy). */
+    _Static_assert(sizeof(DecodedHeader) == sizeof(BlockHeader), "DecodedHeader must match BlockHeader size");
+    DecodedHeader* out = ((DecodedHeader*) (void*) final_pixels) - 1;
     out->width = final_w;
     out->height = final_h;
     out->format = fmt;
     out->reserved = 0;
-    memcpy(out + 1, final_pixels, (size_t) out_rgba_bytes);
-    guest_free(final_pixels);
     return (uint32_t) (uintptr_t) out;
 }
 

@@ -48,6 +48,10 @@ void limits() {
     auto large = load("large.png");
     CHECK(!decode(large,{.max_memory_bytes=2*mib}));
     CHECK(decode(large,{.max_memory_bytes=8*mib}));
+    // Tightening max_memory_bytes after a larger decode must still enforce the smaller cap.
+    CHECK(!decode(large,{.max_memory_bytes=2*mib}));
+    CHECK(decode(data,{.max_memory_bytes=mib})==std::unexpected(DecodeError::MemoryLimitExceeded));
+    CHECK(decode(load("rgba.png"),{.max_memory_bytes=mib}));
 
     // Exercise the guest allocator independently of the wrapper's extra page limit.
     detail::Sandbox sandbox;
