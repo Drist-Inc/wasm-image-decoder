@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(wasm_image_decoder LANGUAGES C CXX)
 
+include(cmake/ReproducibleBuild.cmake)
+
 option(WASM_IMG_BUILD_TESTS "Build decoder validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(WASM_IMG_BUILD_BENCH "Build decoder microbenchmark" ${PROJECT_IS_TOP_LEVEL})
 option(WASM_IMG_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
