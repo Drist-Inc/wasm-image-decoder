@@ -59,7 +59,7 @@ ctest --test-dir build-tsan --output-on-failure --verbose
 
 ## Regenerating `generated/driscord_img_decoder.{c,h}`
 
-The pre-generated C files and WABT runtime are committed so standard CMake builds run 100% offline. To rebuild from `guest/wasm_decoder.c`:
+The pre-generated C files and WABT runtime are committed so standard CMake builds run 100% offline. Rebuilding from `guest/wasm_decoder.c` requires Clang with the `wasm32` target (`clang --target=wasm32`) plus WABT 1.0.42+ (`wasm2c` and `wasm-objdump`, overridable via `WASM2C` and `WASM_OBJDUMP`):
 
 ```sh
 WASM2C=/path/to/wasm2c ./scripts/build_wasm_image_decoder.sh
