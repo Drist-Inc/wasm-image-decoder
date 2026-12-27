@@ -37,8 +37,7 @@ int main() {
                 kWarmup, kIters);
     std::printf("%-18s %10s %10s %12s\n", "fixture", "us/decode", "decodes/s", "bytes");
 
-    for (const auto& sample : samples) {
-        const auto encoded = load(sample.name);
+    auto measure = [&](const Sample& sample, const Bytes& encoded) {
         DecodeLimits limits{};
         limits.required_format = sample.format;
         limits.apply_exif_orientation = (sample.format == ImageFormat::Jpeg);
@@ -66,6 +65,15 @@ int main() {
         const double med_us = median3(rounds);
         const double rate = med_us > 0.0 ? 1e6 / med_us : 0.0;
         std::printf("%-18s %10.2f %10.0f %12zu\n", sample.name, med_us, rate, encoded.size());
-    }
+    };
+    for (const auto& sample : samples)
+        measure(sample, load(sample.name));
+
+    const auto avatar = square_bmp(32);
+    measure({"32x32", ImageFormat::Bmp, 32, 32}, avatar);
+    CHECK(decode(square_bmp(640)));
+    measure({"32x32 after 640", ImageFormat::Bmp, 32, 32}, avatar);
+    CHECK(decode(square_bmp(1024)));
+    measure({"32x32 after 1024", ImageFormat::Bmp, 32, 32}, avatar);
     return 0;
 }

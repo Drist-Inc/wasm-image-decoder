@@ -82,11 +82,6 @@ void copy_rgba_to_bgra(uint8_t* dst, const uint8_t* src, size_t size) {
 #endif
 }
 
-struct ScrubGuard {
-    detail::ReusableSandbox& sandbox;
-    ~ScrubGuard() { sandbox.scrub_or_release(); }
-};
-
 std::expected<ImageInfo, DecodeError> decode_impl(std::span<const uint8_t> input, const DecodeLimits& limits,
                                                 std::span<uint8_t> output, std::vector<uint8_t>* owned) {
     using enum DecodeError;
@@ -99,8 +94,8 @@ std::expected<ImageInfo, DecodeError> decode_impl(std::span<const uint8_t> input
     if (!limits.max_width || !limits.max_height || !limits.max_pixels)
         return std::unexpected(InvalidOrUnsupportedImage);
 
-    thread_local detail::ReusableSandbox sandbox;
-    ScrubGuard scrub{sandbox};
+    detail::SandboxLease lease;
+    auto& sandbox = lease.get();
 
     auto& memory = sandbox.memory();
     uint32_t result = 0;

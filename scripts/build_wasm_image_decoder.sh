@@ -36,7 +36,7 @@ clang \
     -mnontrapping-fptoint \
     -Wl,--no-entry \
     -Wl,--strip-all \
-    -Wl,--initial-memory=1048576 \
+    -Wl,--initial-memory=327680 \
     -Wl,--max-memory=67108864 \
     -Wl,-z,stack-size=262144 \
     -I"${DECODER_DIR}/guest" \

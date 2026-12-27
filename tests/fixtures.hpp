@@ -25,6 +25,21 @@ inline Bytes load(const char* name) {
     return data;
 }
 
+inline Bytes square_bmp(std::uint32_t side) {
+    auto data = load("bottom32.bmp");
+    const auto pixel_bytes = side * side * 4;
+    data.resize(54 + pixel_bytes, 0xa5);
+    auto put = [&](size_t offset, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i)
+            data[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    };
+    put(2, 54 + pixel_bytes);
+    put(18, side);
+    put(22, side);
+    put(34, pixel_bytes);
+    return data;
+}
+
 struct Sample {
     const char* name;
     ImageFormat format;

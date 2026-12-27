@@ -1,6 +1,6 @@
 #pragma once
 
-#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -61,22 +61,14 @@ class Sandbox {
     w2c_driscord__img__decoder instance{};
 };
 
-// Thread-local reusable sandbox that avoids per-decode calloc/munmap page-fault churn while
-// preserving full trap isolation, memory limits, and clean-room linear memory between calls.
 class ReusableSandbox {
   public:
-    static constexpr std::uint32_t kRetainMaxBytes = 16u * 1024u * 1024u;
+    static constexpr std::uint32_t kRetainMaxBytes = 4u * 1024u * 1024u;
 
     ReusableSandbox() = default;
     ReusableSandbox(const ReusableSandbox&) = delete;
     ReusableSandbox& operator=(const ReusableSandbox&) = delete;
-    ~ReusableSandbox() {
-        destroy_instance();
-        if (rt_initialized_) {
-            wasm_rt_free();
-            rt_initialized_ = false;
-        }
-    }
+    ~ReusableSandbox() { destroy_instance(); }
 
     void destroy_instance() {
         if (instantiated_) {
@@ -95,25 +87,25 @@ class ReusableSandbox {
         if (!instantiated_)
             return;
         auto& mem = instance_.w2c_memory;
-        if (!mem.data || mem.size > kRetainMaxBytes || mem.size < heap_base_) {
+        if (!mem.data || mem.size > kRetainMaxBytes || mem.size < heap_base_ || data_snapshot_.empty()) {
             destroy_instance();
             return;
         }
-        // Zero all linear memory so no stack or heap bytes from a prior image can ever leak.
+        // Only memory.grow can raise the checked bound. Clear every exposed page, including
+        // slack beyond the guest's writable heap cursor, before hiding the clean tail again.
         std::memset(mem.data, 0, mem.size);
         std::memcpy(mem.data + initial_g0_, data_snapshot_.data(), data_snapshot_.size());
         instance_.w2c_g0 = initial_g0_;
+        mem.pages = initial_pages_;
+        mem.size = mem.pages * mem.page_size;
         mem.max_pages = initial_max_pages_;
     }
 
     // Runs `call` inside a trap-protected sandbox. On any trap, destroys the instance immediately
     // so a trapped execution can never contaminate subsequent decodes.
     bool run(std::uint32_t max_memory_bytes, auto call) {
-        if (!rt_initialized_) {
-            wasm_rt_init();
-            rt_initialized_ = true;
-        }
-        if (instantiated_ && instance_.w2c_memory.size > max_memory_bytes)
+        auto& mem = memory();
+        if (instantiated_ && static_cast<std::uint64_t>(mem.data_end - mem.data) > max_memory_bytes)
             destroy_instance();
 
         if (!instantiated_) {
@@ -162,6 +154,7 @@ class ReusableSandbox {
     void capture_initial_state() {
         auto& mem = instance_.w2c_memory;
         initial_g0_ = instance_.w2c_g0;
+        initial_pages_ = mem.pages;
         initial_max_pages_ = mem.max_pages;
         if (heap_base_ > initial_g0_ && heap_base_ <= mem.size) {
             data_snapshot_.assign(mem.data + initial_g0_, mem.data + heap_base_);
@@ -171,12 +164,49 @@ class ReusableSandbox {
     }
 
     w2c_driscord__img__decoder instance_{};
-    bool rt_initialized_ = false;
     bool instantiated_ = false;
     std::uint32_t initial_g0_ = 0;
     std::uint32_t heap_base_ = 0;
+    std::uint64_t initial_pages_ = 0;
     std::uint64_t initial_max_pages_ = 0;
     std::vector<std::uint8_t> data_snapshot_;
+};
+
+// Keep instance addresses stable: the wasm2c function table points back to its instance.
+class SandboxLease {
+  public:
+    SandboxLease() {
+        wasm_rt_init();
+        // Process-lifetime bounded pool (max 4 slots x 4 MiB) avoids static destruction races
+        // with background decoder threads still holding a lease at process exit.
+        static auto* const pool = new Slot[4];
+        for (size_t i = 0; i < 4; ++i) {
+            if (!pool[i].busy.test_and_set(std::memory_order_acquire)) {
+                slot_ = &pool[i];
+                break;
+            }
+        }
+    }
+
+    ~SandboxLease() {
+        if (slot_) {
+            slot_->sandbox.scrub_or_release();
+            slot_->busy.clear(std::memory_order_release);
+        } else {
+            overflow_.destroy_instance();
+        }
+        wasm_rt_free();
+    }
+
+    ReusableSandbox& get() { return slot_ ? slot_->sandbox : overflow_; }
+
+  private:
+    struct Slot {
+        std::atomic_flag busy{};
+        ReusableSandbox sandbox;
+    };
+    Slot* slot_ = nullptr;
+    ReusableSandbox overflow_;
 };
 
 } // namespace wasm_image_decoder::detail

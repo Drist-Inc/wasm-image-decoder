@@ -1449,7 +1449,7 @@ static const u8 data_segment_data_w2c_driscord__img__decoder_d1[] = {
 };
 
 static void init_memories(w2c_driscord__img__decoder* instance) {
-  wasm_rt_allocate_memory(&instance->w2c_memory, 16, 1024, 0, 65536);
+  wasm_rt_allocate_memory(&instance->w2c_memory, 5, 1024, 0, 65536);
   LOAD_DATA(instance->w2c_memory, 262144u, data_segment_data_w2c_driscord__img__decoder_d0, 1360);
   LOAD_DATA(instance->w2c_memory, 263504u, data_segment_data_w2c_driscord__img__decoder_d1, 4);
 }

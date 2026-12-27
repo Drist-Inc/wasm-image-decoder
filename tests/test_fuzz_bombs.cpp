@@ -58,7 +58,7 @@ void limits() {
     CHECK(sandbox.run([](auto* instance) {
         w2c_driscord__img__decoder_wasm_set_memory_limit(instance,mib);
         CHECK(!w2c_driscord__img__decoder_wasm_alloc(instance,mib));
-        CHECK(instance->w2c_memory.size==mib);
+        CHECK(instance->w2c_memory.size == 5 * WASM_DEFAULT_PAGE_SIZE);
         w2c_driscord__img__decoder_wasm_set_memory_limit(instance,2*mib);
         CHECK(w2c_driscord__img__decoder_wasm_alloc(instance,mib));
         CHECK(instance->w2c_memory.size>mib && instance->w2c_memory.size<=2*mib);

@@ -128,6 +128,12 @@ static int MEMORY_API_NAME(expand_data_allocation)(MEMORY_TYPE* memory,
   }
 #endif
 
+#if defined(WASM_RT_MEM_OPS) && !WASM_RT_USE_MMAP && !WABT_BIG_ENDIAN
+  // The decoder keeps a zeroed reserve beyond the guest-visible page count.
+  if (memory->data && new_size <= (uint64_t)(memory->data_end - memory->data)) {
+    return 0;
+  }
+#endif
   uint8_t* new_data = realloc((void*)memory->data, new_size);
   if (new_data == NULL) {
     return -1;

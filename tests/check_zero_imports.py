@@ -37,6 +37,6 @@ require("++wasm_rt_call_stack_depth > WASM_RT_MAX_CALL_STACK_DEPTH" in source
 require("a + (uint64_t)sizeof(t) > mem->size" in source and "TRAP(OOB);" in source
         and "MEMCHECK_DEFAULT32(mem, wasm_rt_local_memory_size, addr, mem_type);" in source,
         "missing linear memory checks")
-require("wasm_rt_allocate_memory(&instance->w2c_memory, 16, 1024, 0, 65536);" in source,
+require("wasm_rt_allocate_memory(&instance->w2c_memory, 5, 1024, 0, 65536);" in source,
         "unexpected module memory limits")
-print("No imports, explicit bounds and stack checks, 16 to 1024 pages")
+print("No imports, explicit bounds and stack checks, 5 to 1024 pages")
